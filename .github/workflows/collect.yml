@@ -1,0 +1,249 @@
+# Copy of Shipside's template (at-inc/shipside@4b84a0d17a284659d88196b9d38456d428c5ed8f, .github/workflows/collect.yml)
+# for the production ledger repository at-inc/shipside-ledger. Source: release/ledger-workflows/ in at-inc/kms, next to
+# CAVE's own copies. Changes from the template:
+#   - this repository IS the ledger (LEDGER_DIR "."), and it holds the production channel only;
+#   - each product brings its own tooling and pinned root: for cave, the vendored Shipside tooling in shipside/ and
+#     CAVE's compiled-in production root enclave/deploy/shipside-root.json, both from at-inc/cave's default branch (public, read without a token).
+#     Only cave is accepted for now (see "Resolve the product's source"); others join by adding their case;
+#   - the deploy hook goes to vars.SHIPSIDE_DEPLOY_REPO with secrets.SHIPSIDE_DEPLOY_TOKEN (publish.yml).
+# Collects signatures for a drafted release (spec/FORMAT.md §3, DESIGN D8).
+#   push to shipside/<product>/production/<sequence> touching sigs/: a signer pushed a sigs/<keyid>.json file
+#   issue_comment (created) on such a PR: a comment containing a `shipside-sig/v1 ...` line
+# Every signature is verified against the statement and the product role; who pushed or commented
+# does not matter. Valid ones are committed as sigs/<keyid>.json. When the threshold is met the
+# publish workflow runs.
+#
+# The tooling always runs from the product's default branch; the release branch is checked out as data only.
+# Only the collect job can write (contents: write); the bot job holds the chat secrets but no write.
+name: shipside-collect
+
+on:
+  push:
+    branches: ['shipside/*/production/*']
+    paths: ['**/sigs/*.json']
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: shipside-collect-${{ github.event.issue.number || github.ref }}
+  cancel-in-progress: false
+
+env:
+  # This repository is the production ledger (FORMAT §9): trust/, keys/, builders/ and releases/ at its top level.
+  LEDGER_DIR: .
+
+jobs:
+  collect:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.issue.pull_request && contains(github.event.comment.body, 'shipside-sig/v1'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+      issues: read
+    outputs:
+      branch: ${{ steps.branch.outputs.branch }}
+      product: ${{ steps.info.outputs.product }}
+      channel: ${{ steps.info.outputs.channel }}
+      sequence: ${{ steps.info.outputs.sequence }}
+      published: ${{ steps.info.outputs.published }}
+      count: ${{ steps.collect.outputs.count }}
+      threshold: ${{ steps.collect.outputs.threshold }}
+      met: ${{ steps.collect.outputs.met }}
+      new: ${{ steps.collect.outputs.new }}
+      pr: ${{ steps.branch.outputs.pr }}
+    steps:
+      - name: Resolve the release branch and its pull request
+        id: branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PUSH_REF: ${{ github.ref_name }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            branch=$PUSH_REF
+          else
+            head_repo=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$ISSUE" --jq '.head.repo.full_name')
+            [ "$head_repo" = "$GITHUB_REPOSITORY" ] || { echo "PR from another repository: ignored"; exit 1; }
+            branch=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$ISSUE" --jq '.head.ref')
+          fi
+          # This ledger holds the production channel only. The tooling validates the full name again below.
+          [[ "$branch" =~ ^shipside/([a-z0-9][a-z0-9-]{0,63})/production/[1-9][0-9]{0,15}$ ]] \
+            || { echo "::error::$branch is not shipside/<product>/production/<sequence>"; exit 1; }
+          product=${BASH_REMATCH[1]}
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json url --jq '.[0].url // ""')
+          { echo "branch=$branch"; echo "product=$product"; echo "pr=$pr"; } >> "$GITHUB_OUTPUT"
+      - name: Resolve the product's source (tooling and pinned root)
+        id: src
+        env:
+          PRODUCT: ${{ steps.branch.outputs.product }}
+        run: |
+          set -euo pipefail
+          case "$PRODUCT" in
+            cave) repo=at-inc/cave; tooling=shipside; root_dir=enclave/deploy; root=enclave/deploy/shipside-root.json ;;
+            *) echo "::error::product $PRODUCT is not released through this ledger"; exit 1 ;;
+          esac
+          { echo "repo=$repo"; echo "tooling=$tooling"; echo "root_dir=$root_dir"; echo "root=$root"; } >> "$GITHUB_OUTPUT"
+      - name: Check out the product's Shipside tooling and pinned root (its default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.src.outputs.repo }}
+          path: product
+          sparse-checkout: |
+            ${{ steps.src.outputs.tooling }}
+            ${{ steps.src.outputs.root_dir }}
+          persist-credentials: false
+      - name: Use the product's tooling
+        env:
+          TOOLING: ${{ steps.src.outputs.tooling }}
+        run: ln -s "product/$TOOLING" tooling
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Build the tooling
+        working-directory: tooling
+        run: |
+          set -euo pipefail
+          (cd ts && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+          (cd tools && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+      - name: Validate the branch name
+        env:
+          BRANCH: ${{ steps.branch.outputs.branch }}
+        run: node tooling/tools/bin/shipside info --branch "$BRANCH" > /dev/null
+      - name: Check out the release branch (data only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.branch.outputs.branch }}
+          path: ledger
+          persist-credentials: false
+      - name: Parsed release fields
+        id: info
+        env:
+          BRANCH: ${{ steps.branch.outputs.branch }}
+        run: node tooling/tools/bin/shipside info --branch "$BRANCH" --ledger "ledger/$LEDGER_DIR" | tee -a "$GITHUB_OUTPUT"
+      - name: Collect and verify signatures
+        id: collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.branch.outputs.pr }}
+          P: ${{ steps.info.outputs.product }}
+          C: ${{ steps.info.outputs.channel }}
+          N: ${{ steps.info.outputs.sequence }}
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/comments.txt"
+          if [ -n "$PR" ]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/issues/${PR##*/}/comments" --jq '.[].body' > "$RUNNER_TEMP/comments.txt"
+          fi
+          node tooling/tools/bin/shipside collect --ledger "ledger/$LEDGER_DIR" --product "$P" --channel "$C" --sequence "$N" \
+            --comments "$RUNNER_TEMP/comments.txt" --json > "$RUNNER_TEMP/collect.json"
+          cat "$RUNNER_TEMP/collect.json"
+          new=$(cd ledger && git status --porcelain -- "$LEDGER_DIR/releases/$P/$C/$N/sigs" | sed -n 's|.*/sigs/\([0-9a-f]\{64\}\)\.json$|\1|p' | paste -sd, -)
+          {
+            echo "count=$(jq -r .count "$RUNNER_TEMP/collect.json")"
+            echo "threshold=$(jq -r .threshold "$RUNNER_TEMP/collect.json")"
+            echo "met=$(jq -r .met "$RUNNER_TEMP/collect.json")"
+            echo "new=$new"
+          } >> "$GITHUB_OUTPUT"
+      - name: Commit valid signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.branch.outputs.branch }}
+          P: ${{ steps.info.outputs.product }}
+          C: ${{ steps.info.outputs.channel }}
+          N: ${{ steps.info.outputs.sequence }}
+        working-directory: ledger
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain -- "$LEDGER_DIR/releases/$P/$C/$N/sigs")" ]; then echo "nothing new"; exit 0; fi
+          gh auth setup-git
+          git config user.name "shipside-release"
+          git config user.email "shipside-release@users.noreply.github.com"
+          git add -- "$LEDGER_DIR/releases/$P/$C/$N/sigs"
+          git commit -q -m "shipside: signatures for $P/$C/$N"
+          git push -q origin "HEAD:$BRANCH"
+
+  notify:
+    # Optional: without SLACK_BOT_TOKEN + SLACK_NOTIFY_USERS or SLACK_RELEASE_WEBHOOK the bot only prints its check.
+    needs: collect
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve the product's source (tooling and pinned root)
+        id: src
+        env:
+          PRODUCT: ${{ needs.collect.outputs.product }}
+        run: |
+          set -euo pipefail
+          case "$PRODUCT" in
+            cave) repo=at-inc/cave; tooling=shipside; root_dir=enclave/deploy; root=enclave/deploy/shipside-root.json ;;
+            *) echo "::error::product $PRODUCT is not released through this ledger"; exit 1 ;;
+          esac
+          { echo "repo=$repo"; echo "tooling=$tooling"; echo "root_dir=$root_dir"; echo "root=$root"; } >> "$GITHUB_OUTPUT"
+      - name: Check out the product's Shipside tooling and pinned root (its default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.src.outputs.repo }}
+          path: product
+          sparse-checkout: |
+            ${{ steps.src.outputs.tooling }}
+            ${{ steps.src.outputs.root_dir }}
+          persist-credentials: false
+      - name: Use the product's tooling
+        env:
+          TOOLING: ${{ steps.src.outputs.tooling }}
+        run: ln -s "product/$TOOLING" tooling
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.collect.outputs.branch }}
+          path: ledger
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Build the tooling
+        working-directory: tooling
+        run: |
+          set -euo pipefail
+          (cd ts && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+          (cd tools && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+      - name: Signature and threshold notices with an independent check
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_NOTIFY_USERS: ${{ vars.SLACK_NOTIFY_USERS }}
+          SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+          PINNED_ROOT: product/${{ steps.src.outputs.root }}
+          P: ${{ needs.collect.outputs.product }}
+          C: ${{ needs.collect.outputs.channel }}
+          N: ${{ needs.collect.outputs.sequence }}
+          NEW: ${{ needs.collect.outputs.new }}
+          MET: ${{ needs.collect.outputs.met }}
+          PR: ${{ needs.collect.outputs.pr }}
+        run: |
+          set -euo pipefail
+          export SHIPSIDE_TRUSTED_ROOT="$PINNED_ROOT"
+          sel=(--ledger "ledger/$LEDGER_DIR" --product "$P" --channel "$C" --sequence "$N")
+          if [ -n "$NEW" ]; then node tooling/tools/bin/shipside bot signature "${sel[@]}" --new "$NEW" --pr "$PR"; fi
+          if [ "$MET" = true ] && [ -n "$NEW" ]; then node tooling/tools/bin/shipside bot threshold "${sel[@]}" --pr "$PR"; fi
+
+  publish:
+    needs: collect
+    if: needs.collect.outputs.met == 'true' && needs.collect.outputs.published != 'true'
+    uses: ./.github/workflows/publish.yml
+    with:
+      branch: ${{ needs.collect.outputs.branch }}
+    permissions:
+      contents: write
+      pull-requests: write
+    secrets:
+      SHIPSIDE_DEPLOY_TOKEN: ${{ secrets.SHIPSIDE_DEPLOY_TOKEN }}
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
