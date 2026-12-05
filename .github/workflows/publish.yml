@@ -1,0 +1,272 @@
+# Copy of Shipside's template (at-inc/shipside@4b84a0d17a284659d88196b9d38456d428c5ed8f, .github/workflows/publish.yml)
+# for the production ledger repository at-inc/shipside-ledger. Source: release/ledger-workflows/ in at-inc/kms, next to
+# CAVE's own copies. Changes from the template:
+#   - this repository IS the ledger (LEDGER_DIR "."), and it holds the production channel only;
+#   - each product brings its own tooling and pinned root: for cave, the vendored Shipside tooling in shipside/ and
+#     CAVE's compiled-in production root enclave/deploy/shipside-root.json, both from at-inc/cave's default branch (public, read without a token).
+#     Only cave is accepted for now; others join by adding their case;
+#   - the deploy hook dispatches to vars.SHIPSIDE_DEPLOY_REPO (at-inc/cave) with secrets.SHIPSIDE_DEPLOY_TOKEN, and
+#     does nothing without them.
+# Publishes a release whose signatures meet the threshold (spec/FORMAT.md §7, §9; DESIGN D4):
+#   1. log the release's signing digest under one of its counted signers and fetch the proof.
+#      Which log is decided by the channel in the PARSED statement (production: the public Rekor),
+#      never by a repository variable;
+#   2. assemble the bundle and check it with @shipside/verify and every verifier CLI built here
+#      (TypeScript, Rust, C++), failing on any disagreement;
+#   3. commit the bundle, tag shipside/<product>/<channel>/<sequence>, merge the pull request;
+#   4. deploy hook: repository_dispatch "shipside-release" to SHIPSIDE_DEPLOY_REPO (or nothing).
+#      The hook is a trigger, not trust: the deploy side MUST verify the bundle itself.
+# Called by collect.yml when the threshold is met, or run by hand for a branch.
+name: shipside-publish
+
+on:
+  workflow_call:
+    inputs:
+      branch:
+        description: Release branch shipside/<product>/production/<sequence>
+        type: string
+        required: true
+    secrets:
+      SHIPSIDE_DEPLOY_TOKEN:
+        required: false
+      SLACK_BOT_TOKEN:
+        required: false
+      SLACK_RELEASE_WEBHOOK:
+        required: false
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Release branch shipside/<product>/production/<sequence>
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: shipside-publish-${{ inputs.branch }}
+  cancel-in-progress: false
+
+env:
+  # This repository is the production ledger (FORMAT §9): trust/, keys/, builders/ and releases/ at its top level.
+  LEDGER_DIR: .
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      product: ${{ steps.info.outputs.product }}
+      channel: ${{ steps.info.outputs.channel }}
+      sequence: ${{ steps.info.outputs.sequence }}
+      release_id: ${{ steps.info.outputs.release_id }}
+      bundle: ${{ steps.info.outputs.release_dir }}/bundle.json
+    steps:
+      - name: Resolve the product's source (tooling and pinned root)
+        id: src
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          # This ledger holds the production channel only. The tooling validates the full name again below.
+          [[ "$BRANCH" =~ ^shipside/([a-z0-9][a-z0-9-]{0,63})/production/[1-9][0-9]{0,15}$ ]] \
+            || { echo "::error::$BRANCH is not shipside/<product>/production/<sequence>"; exit 1; }
+          case "${BASH_REMATCH[1]}" in
+            cave) repo=at-inc/cave; tooling=shipside; root_dir=enclave/deploy; root=enclave/deploy/shipside-root.json ;;
+            *) echo "::error::product ${BASH_REMATCH[1]} is not released through this ledger"; exit 1 ;;
+          esac
+          { echo "repo=$repo"; echo "tooling=$tooling"; echo "root_dir=$root_dir"; echo "root=$root"; } >> "$GITHUB_OUTPUT"
+      - name: Check out the product's Shipside tooling and pinned root (its default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.src.outputs.repo }}
+          path: product
+          sparse-checkout: |
+            ${{ steps.src.outputs.tooling }}
+            ${{ steps.src.outputs.root_dir }}
+          persist-credentials: false
+      - name: Use the product's tooling
+        env:
+          TOOLING: ${{ steps.src.outputs.tooling }}
+        run: ln -s "product/$TOOLING" tooling
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Build the tooling and the verifier CLIs
+        working-directory: tooling
+        run: |
+          set -euo pipefail
+          (cd ts && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+          (cd tools && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+          sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev >/dev/null
+          (cd rust && cargo build --release --locked -p shipside-verify-cli)
+          (cd cpp && make out/shipside-verify OPENSSL_PREFIX=)
+      - name: Validate the branch name
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: node tooling/tools/bin/shipside info --branch "$BRANCH" > /dev/null
+      - name: Check out the release branch (data only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.branch }}
+          path: ledger
+          # Full history, so the fast-forward of the default branch below can prove ancestry.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Parsed release fields
+        id: info
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          node tooling/tools/bin/shipside info --branch "$BRANCH" --ledger "ledger/$LEDGER_DIR" | tee "$RUNNER_TEMP/info"
+          # release_dir relative to this repository's root (the bundle path in the deploy hook's payload).
+          sed 's|^release_dir=ledger/|release_dir=|' "$RUNNER_TEMP/info" >> "$GITHUB_OUTPUT"
+      - name: Refuse to publish twice
+        env:
+          GH_TOKEN: ${{ github.token }}
+          P: ${{ steps.info.outputs.product }}
+          C: ${{ steps.info.outputs.channel }}
+          N: ${{ steps.info.outputs.sequence }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/shipside/$P/$C/$N" >/dev/null 2>&1; then
+            echo "::error::tag shipside/$P/$C/$N already exists"; exit 1
+          fi
+      - name: Threshold, log entry and proof
+        env:
+          P: ${{ steps.info.outputs.product }}
+          C: ${{ steps.info.outputs.channel }}
+          N: ${{ steps.info.outputs.sequence }}
+        run: |
+          set -euo pipefail
+          sel=(--ledger "ledger/$LEDGER_DIR" --product "$P" --channel "$C" --sequence "$N")
+          node tooling/tools/bin/shipside collect "${sel[@]}" --require-threshold
+          # The tool reads the channel from the statement bytes and picks the log itself (production: the public Rekor).
+          node tooling/tools/bin/shipside rekor upload "${sel[@]}"
+      - name: Assemble and cross-check
+        env:
+          PINNED_ROOT: product/${{ steps.src.outputs.root }}
+          P: ${{ steps.info.outputs.product }}
+          C: ${{ steps.info.outputs.channel }}
+          N: ${{ steps.info.outputs.sequence }}
+        run: |
+          node tooling/tools/bin/shipside assemble --ledger "ledger/$LEDGER_DIR" --product "$P" --channel "$C" --sequence "$N" \
+            --trusted-root "$PINNED_ROOT" --require ts,rust,cpp
+      - name: Commit, tag, merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+          P: ${{ steps.info.outputs.product }}
+          C: ${{ steps.info.outputs.channel }}
+          N: ${{ steps.info.outputs.sequence }}
+          RID: ${{ steps.info.outputs.release_id }}
+          BASE: ${{ github.event.repository.default_branch }}
+        working-directory: ledger
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git config user.name "shipside-release"
+          git config user.email "shipside-release@users.noreply.github.com"
+          git add -- "$LEDGER_DIR/releases/$P/$C/$N"
+          git commit -q -m "shipside: publish $P/$C/$N ($RID)"
+          git push -q origin "HEAD:$BRANCH"
+          tag="shipside/$P/$C/$N"
+          git tag -a "$tag" -m "shipside release $P/$C/$N $RID"
+          git push -q origin "refs/tags/$tag"
+          # Merging records the release on the default branch for the next draft's predecessor.
+          # Branch protection may require a human; that is fine.
+          # Without a pull request, fast-forward the default branch to the published release instead,
+          # so the next draft finds its predecessor.
+          gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --merge \
+            || { git fetch -q origin "$BASE" && git push -q origin "HEAD:refs/heads/$BASE"; } \
+            || echo "::notice::merge $BRANCH into $BASE by hand for $tag"
+
+  deploy-hook:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: repository_dispatch to the deploy repository (a trigger, not trust)
+        env:
+          GH_TOKEN: ${{ secrets.SHIPSIDE_DEPLOY_TOKEN }}
+          DEPLOY_REPO: ${{ vars.SHIPSIDE_DEPLOY_REPO }}
+          P: ${{ needs.publish.outputs.product }}
+          C: ${{ needs.publish.outputs.channel }}
+          N: ${{ needs.publish.outputs.sequence }}
+          RID: ${{ needs.publish.outputs.release_id }}
+          BUNDLE: ${{ needs.publish.outputs.bundle }}
+        run: |
+          set -euo pipefail
+          # SHIPSIDE_DEPLOY_REPO names cave's deploy repository; other products will need their own.
+          [ "$P" = cave ] || { echo "no deploy hook for product $P; nothing to do"; exit 0; }
+          if [ -z "$GH_TOKEN" ] || [ -z "$DEPLOY_REPO" ]; then echo "::notice::no deploy hook configured (SHIPSIDE_DEPLOY_REPO / SHIPSIDE_DEPLOY_TOKEN); nothing to do"; exit 0; fi
+          [[ "$DEPLOY_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::bad SHIPSIDE_DEPLOY_REPO"; exit 1; }
+          jq -n --arg p "$P" --arg c "$C" --argjson n "$N" --arg r "$RID" --arg b "$BUNDLE" --arg l "$GITHUB_REPOSITORY" \
+            '{event_type: "shipside-release", client_payload: {product: $p, channel: $c, sequence: $n, releaseId: $r, bundle: $b, ledger: $l, tag: "shipside/\($p)/\($c)/\($n)"}}' \
+            | gh api "repos/$DEPLOY_REPO/dispatches" --method POST --input -
+          echo "dispatched shipside-release to $DEPLOY_REPO"
+
+  notify:
+    # Optional: without SLACK_BOT_TOKEN + SLACK_NOTIFY_USERS or SLACK_RELEASE_WEBHOOK the bot only prints its check.
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve the product's source (tooling and pinned root)
+        id: src
+        env:
+          PRODUCT: ${{ needs.publish.outputs.product }}
+        run: |
+          set -euo pipefail
+          case "$PRODUCT" in
+            cave) repo=at-inc/cave; tooling=shipside; root_dir=enclave/deploy; root=enclave/deploy/shipside-root.json ;;
+            *) echo "::error::product $PRODUCT is not released through this ledger"; exit 1 ;;
+          esac
+          { echo "repo=$repo"; echo "tooling=$tooling"; echo "root_dir=$root_dir"; echo "root=$root"; } >> "$GITHUB_OUTPUT"
+      - name: Check out the product's Shipside tooling and pinned root (its default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.src.outputs.repo }}
+          path: product
+          sparse-checkout: |
+            ${{ steps.src.outputs.tooling }}
+            ${{ steps.src.outputs.root_dir }}
+          persist-credentials: false
+      - name: Use the product's tooling
+        env:
+          TOOLING: ${{ steps.src.outputs.tooling }}
+        run: ln -s "product/$TOOLING" tooling
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.branch }}
+          path: ledger
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Build the tooling
+        working-directory: tooling
+        run: |
+          set -euo pipefail
+          (cd ts && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+          (cd tools && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+      - name: Rekor and published notices with an independent check
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_NOTIFY_USERS: ${{ vars.SLACK_NOTIFY_USERS }}
+          SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+          PINNED_ROOT: product/${{ steps.src.outputs.root }}
+          P: ${{ needs.publish.outputs.product }}
+          C: ${{ needs.publish.outputs.channel }}
+          N: ${{ needs.publish.outputs.sequence }}
+        run: |
+          set -euo pipefail
+          export SHIPSIDE_TRUSTED_ROOT="$PINNED_ROOT"
+          sel=(--ledger "ledger/$LEDGER_DIR" --product "$P" --channel "$C" --sequence "$N")
+          node tooling/tools/bin/shipside bot rekor "${sel[@]}"
+          node tooling/tools/bin/shipside bot published "${sel[@]}"
